@@ -22,8 +22,8 @@ from telegram.ext import (
 )
 
 # --- CONFIGURATION (GitHub + Railway Env Vars with Local Fallback) ---
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "9196679452:AAEdy3X6cvnOIxSBK4A6CIKNazdR8UhPzhk")
-ADMIN_USER_ID = int(os.environ.get("ADMIN_USER_ID", "395992605"))
+BOT_TOKEN = os.environ.get("BOT_TOKEN")
+ADMIN_USER_ID = int(os.environ.get("ADMIN_USER_ID"))
 DB_PATH = os.environ.get("DB_PATH", "music_catalog.db")
 PAGE_SIZE = 10
 
