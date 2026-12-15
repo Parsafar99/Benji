@@ -278,7 +278,12 @@ async def json_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 def get_connection() -> sqlite3.Connection:
-    return sqlite3.connect(DB_FILE)
+    db_path = os.path.abspath(DB_FILE)
+    parent = os.path.dirname(db_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    return sqlite3.connect(db_path)
+
 
 
 def init_db() -> None:
@@ -2289,9 +2294,10 @@ KEEP_BACKUPS = 30
 
 
 def make_backup() -> str:
-    os.makedirs(BACKUP_DIR, exist_ok=True)
-    path = os.path.join(BACKUP_DIR, f"benjies_{datetime.now():%Y-%m-%d}.db")
-    source = sqlite3.connect(DB_FILE)
+    backup_dir = os.path.abspath(BACKUP_DIR)
+    os.makedirs(backup_dir, exist_ok=True)
+    path = os.path.join(backup_dir, f"benjies_{datetime.now():%Y-%m-%d}.db")
+    source = get_connection()
     target = sqlite3.connect(path)
     try:
         source.backup(target)
@@ -2299,11 +2305,13 @@ def make_backup() -> str:
         target.close()
         source.close()
     old_files = sorted(
-        name for name in os.listdir(BACKUP_DIR)
+        name for name in os.listdir(backup_dir)
         if name.startswith("benjies_") and name.endswith(".db")
     )
-    for name in old_files[:-KEEP_BACKUPS]:
-        os.remove(os.path.join(BACKUP_DIR, name))
+    keep = max(KEEP_BACKUPS, 0)
+    trim_files = old_files[:-keep] if keep > 0 else old_files
+    for name in trim_files:
+        os.remove(os.path.join(backup_dir, name))
     return path
 
 
