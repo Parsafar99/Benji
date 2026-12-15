@@ -1,0 +1,26 @@
+{
+  "source": "benjies",
+  "exported_at": "2026-12-15T22:39:53",
+  "scope_month": "all",
+  "summary_month": "2026-12",
+  "all_time": {
+    "income_eur": 0.0,
+    "expense_eur": 0.0,
+    "left_eur": 0.0
+  },
+  "monthly": {
+    "month": "2026-12",
+    "income_eur": 0.0,
+    "fixed_eur": 0.0,
+    "variable_eur": 0.0,
+    "left_eur": 0.0,
+    "unallocated_eur": 0.0,
+    "needs_eur": 0.0,
+    "wants_eur": 0.0,
+    "by_category": []
+  },
+  "budgets": [],
+  "fixed_costs": [],
+  "boxes": [],
+  "transactions": []
+}
