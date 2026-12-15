@@ -4,8 +4,9 @@ import calendar
 import csv
 import io
 import logging
-import json
 import math
+import json
+import base64, urllib.request
 import os
 import re
 import sqlite3
@@ -1281,6 +1282,41 @@ def generate_csv_bytes(month: str | None = None) -> bytes:
 
     return buf.getvalue().encode("utf-8-sig")
 
+def push_money_json_to_github(payload: dict) -> None:
+    token = os.environ.get("GITHUB_TOKEN", "")
+    repo = os.environ.get("GITHUB_REPO", "")
+    path = os.environ.get("MONEY_GITHUB_PATH", "money_bot_backup.json")
+    if not token or not repo:
+        return
+    api_url = f"https://api.github.com/repos/{repo}/contents/{path}"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "FinanceBotSync",
+    }
+    sha = None
+    try:
+        req = urllib.request.Request(api_url, headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            sha = json.loads(resp.read().decode("utf-8")).get("sha")
+    except Exception:
+        pass
+
+    body = {
+        "message": "Auto-sync Finance Bot transaction",
+        "content": base64.b64encode(json.dumps(payload, indent=2).encode("utf-8")).decode("ascii"),
+    }
+    if sha:
+        body["sha"] = sha
+
+    put_req = urllib.request.Request(
+        api_url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={**headers, "Content-Type": "application/json"},
+        method="PUT",
+    )
+    with urllib.request.urlopen(put_req, timeout=12):
+        pass
 
 # ---------- Helpers ----------
 def euros(cents: int) -> str:
