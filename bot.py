@@ -10,10 +10,12 @@ import math
 import os
 import re
 import sqlite3
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 
-import requests
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
@@ -198,7 +200,9 @@ def push_json_to_github(
     if not (token and repo and clean_path):
         return False
 
-    url = f"https://api.github.com/repos/{repo}/contents/{clean_path}"
+    encoded_path = urllib.parse.quote(clean_path, safe="/")
+    query = urllib.parse.urlencode({"ref": branch})
+    url = f"https://api.github.com/repos/{repo}/contents/{encoded_path}?{query}"
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
@@ -209,21 +213,21 @@ def push_json_to_github(
     b64_content = base64.b64encode(content_str.encode("utf-8")).decode("ascii")
 
     try:
-        get_resp = requests.get(url, headers=headers, params={"ref": branch}, timeout=12)
         sha = None
-        if get_resp.status_code == 200:
-            existing = get_resp.json()
-            sha = existing.get("sha")
-            existing_b64 = (existing.get("content") or "").replace("\n", "")
-            if existing_b64 == b64_content:
-                return True
-        elif get_resp.status_code not in (404,):
-            logger.warning(
-                "[GitHub Sync] GET %s: %s %s",
-                clean_path,
-                get_resp.status_code,
-                get_resp.text[:200],
-            )
+        get_req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(get_req, timeout=12) as resp:
+                existing = json.loads(resp.read().decode("utf-8"))
+                sha = existing.get("sha")
+                existing_b64 = (existing.get("content") or "").replace("\n", "")
+                if existing_b64 == b64_content:
+                    return True
+        except urllib.error.HTTPError as err:
+            if err.code != 404:
+                body_err = err.read().decode("utf-8", errors="replace")[:200]
+                logger.warning(
+                    "[GitHub Sync] GET %s: %s %s", clean_path, err.code, body_err
+                )
 
         body = {
             "message": commit_msg,
@@ -233,16 +237,21 @@ def push_json_to_github(
         if sha:
             body["sha"] = sha
 
-        put_resp = requests.put(url, headers=headers, json=body, timeout=15)
-        if put_resp.status_code in (200, 201):
-            logger.info("[GitHub Sync OK] %s:%s/%s", repo, branch, clean_path)
-            return True
-
+        put_req = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode("utf-8"),
+            headers={**headers, "Content-Type": "application/json"},
+            method="PUT",
+        )
+        with urllib.request.urlopen(put_req, timeout=15) as resp:
+            if resp.status in (200, 201):
+                logger.info("[GitHub Sync OK] %s:%s/%s", repo, branch, clean_path)
+                return True
+        return False
+    except urllib.error.HTTPError as err:
+        body_err = err.read().decode("utf-8", errors="replace")[:200]
         logger.error(
-            "[GitHub Sync Error] PUT %s: %s %s",
-            clean_path,
-            put_resp.status_code,
-            put_resp.text[:200],
+            "[GitHub Sync Error] PUT %s: %s %s", clean_path, err.code, body_err
         )
         return False
     except Exception as exc:
