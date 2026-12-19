@@ -1,5 +1,6 @@
 """Benjies v0.11 - personal finance Telegram bot for Italy with inline controls."""
 
+import asyncio
 import base64
 import calendar
 import csv
@@ -10,6 +11,7 @@ import math
 import os
 import re
 import sqlite3
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -26,7 +28,10 @@ from telegram.ext import (
     filters,
 )
 
-logging.basicConfig(level=logging.WARNING)
+logging.basicConfig(
+    format="%(asctime)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
 logger = logging.getLogger(__name__)
 
 # ---------- Settings (environment variables, never hard-code the token) ----------
@@ -34,18 +39,12 @@ TOKEN = os.environ["BOT_TOKEN"]
 ALLOWED_USER_ID = int(os.environ.get("ALLOWED_USER_ID", "0"))  # 0 = not set yet
 DB_FILE = os.environ.get("BENJIES_DB", "benjies.db")
 
-GITHUB_SYNC_TOKEN = (
-    os.environ.get("GITHUB_SYNC_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
-).strip()
-GITHUB_SYNC_REPO = (
-    os.environ.get("GITHUB_SYNC_REPO") or os.environ.get("GITHUB_REPO") or ""
-).strip()
-GITHUB_SYNC_BRANCH = os.environ.get("GITHUB_SYNC_BRANCH", "main").strip()
-GITHUB_BENJIES_SYNC_PATH = (
+GITHUB_SYNC_BRANCH_DEFAULT = (os.environ.get("GITHUB_SYNC_BRANCH") or "main").strip() or "main"
+GITHUB_BENJIES_SYNC_PATH_DEFAULT = (
     os.environ.get("GITHUB_BENJIES_SYNC_PATH")
     or os.environ.get("MONEY_GITHUB_PATH")
     or "benjies_sync.json"
-).strip().lstrip("/")
+).strip().lstrip("/") or "benjies_sync.json"
 
 DEFAULT_CATEGORY_TYPES: dict[str, str] = {
     "grocery": "need",
@@ -95,6 +94,7 @@ BOT_COMMANDS = [
     BotCommand("help", "How each command works"),
     BotCommand("balance", "Show total income, expenses, and left"),
     BotCommand("json", "Download data as a JSON file for sync"),
+    BotCommand("sync_benjies", "Force-push benjies_sync.json to GitHub"),
     BotCommand("last", "Browse recent records (20 per page)"),
     BotCommand("undo", "Delete the last logged transaction"),
     BotCommand("find", "Search by word, cat:name, or month:YYYY-MM"),
@@ -132,6 +132,7 @@ HELP_SECTIONS: dict[str, str] = {
         "• Type `6,50 grocery chicken` or `12 liquid wine` to set the category directly and teach keywords.\n"
         "• `/menu` — Opens inline buttons for views and quick €5/€10/€20 grocery or €6/€12 liquid logs.\n"
         "• `/balance` — Shows all-time income, expenses, and remaining balance.\n"
+        "• `/sync_benjies` — Force-pushes `benjies_sync.json` to GitHub and shows status.\n"
         "• `/last` — Shows recent entries in pages of 20 with Prev / Next buttons.\n"
         "• `/undo` — Removes the most recent transaction.\n"
         "• `/find <query>` — Searches descriptions, `cat:grocery`, or `month:2026-11`.\n"
@@ -185,20 +186,47 @@ MESSAGE_PATTERN = re.compile(r"^\s*([+-]?)\s*(\d+(?:[.,]\d{1,2})?)\s*(.*)$")
 AMOUNT_TOKEN_PATTERN = re.compile(r"\b(\d{1,5}[.,]\d{2})\b")
 BOX_NAME_PATTERN = re.compile(r"[a-z0-9_]{1,20}")
 
+_BENJIES_GH_LOCK = threading.Lock()
+
 
 # ---------- GitHub Push & JSON Sync ----------
-def push_json_to_github(
+def get_github_benjies_config() -> tuple[str, str, str, str]:
+    token = (
+        os.environ.get("GITHUB_SYNC_TOKEN")
+        or os.environ.get("GITHUB_TOKEN")
+        or ""
+    ).strip()
+    repo = (
+        os.environ.get("GITHUB_SYNC_REPO")
+        or os.environ.get("GITHUB_REPO")
+        or ""
+    ).strip()
+    branch = (
+        os.environ.get("GITHUB_SYNC_BRANCH")
+        or GITHUB_SYNC_BRANCH_DEFAULT
+    ).strip() or "main"
+    path = (
+        os.environ.get("GITHUB_BENJIES_SYNC_PATH")
+        or os.environ.get("MONEY_GITHUB_PATH")
+        or GITHUB_BENJIES_SYNC_PATH_DEFAULT
+    ).strip().lstrip("/") or "benjies_sync.json"
+    return token, repo, branch, path
+
+
+def push_json_to_github_with_status(
     payload: dict,
     file_path: str,
     commit_msg: str,
-    token: str = GITHUB_SYNC_TOKEN,
-    repo: str = GITHUB_SYNC_REPO,
-    branch: str = GITHUB_SYNC_BRANCH,
-) -> bool:
-    """Publishes a JSON payload to GitHub via Contents API if changed."""
+) -> tuple[bool, str]:
+    """Publishes a JSON payload to GitHub via Contents API with 409 SHA retry."""
+    token, repo, branch, _ = get_github_benjies_config()
     clean_path = (file_path or "").strip().lstrip("/")
-    if not (token and repo and clean_path):
-        return False
+    if not token:
+        return False, "Missing GITHUB_SYNC_TOKEN / GITHUB_TOKEN"
+    if not repo:
+        return False, "Missing GITHUB_SYNC_REPO / GITHUB_REPO"
+    if not clean_path:
+        return False, "Missing target file path"
 
     encoded_path = urllib.parse.quote(clean_path, safe="/")
     query = urllib.parse.urlencode({"ref": branch})
@@ -206,57 +234,81 @@ def push_json_to_github(
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
-        "User-Agent": "PersonalGrowthBotSync/1.0",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "BenjiesBotSync/1.1",
     }
 
     content_str = json.dumps(payload, indent=2, ensure_ascii=False)
     b64_content = base64.b64encode(content_str.encode("utf-8")).decode("ascii")
 
-    try:
-        sha = None
-        get_req = urllib.request.Request(url, headers=headers, method="GET")
-        try:
-            with urllib.request.urlopen(get_req, timeout=12) as resp:
-                existing = json.loads(resp.read().decode("utf-8"))
-                sha = existing.get("sha")
-                existing_b64 = (existing.get("content") or "").replace("\n", "")
-                if existing_b64 == b64_content:
-                    return True
-        except urllib.error.HTTPError as err:
-            if err.code != 404:
-                body_err = err.read().decode("utf-8", errors="replace")[:200]
-                logger.warning(
-                    "[GitHub Sync] GET %s: %s %s", clean_path, err.code, body_err
-                )
+    with _BENJIES_GH_LOCK:
+        for attempt in range(2):
+            sha = None
+            get_req = urllib.request.Request(url, headers=headers, method="GET")
+            try:
+                with urllib.request.urlopen(get_req, timeout=12) as resp:
+                    existing = json.loads(resp.read().decode("utf-8"))
+                    sha = existing.get("sha")
+                    existing_b64 = (existing.get("content") or "").replace("\n", "")
+                    if existing_b64 == b64_content:
+                        logger.info("[Benjies GitHub Unchanged] %s:%s/%s", repo, branch, clean_path)
+                        return True, f"Unchanged on {repo}@{branch}:{clean_path}"
+            except urllib.error.HTTPError as err:
+                if err.code != 404:
+                    detail = err.read().decode("utf-8", errors="replace")[:200]
+                    logger.warning("[Benjies GitHub GET] %s %s %s", clean_path, err.code, detail)
+                    return False, f"GET {err.code}: {detail}"
+            except Exception as exc:
+                logger.error("[Benjies GitHub GET exc] %s: %s", clean_path, exc)
+                return False, f"GET error: {exc}"
 
-        body = {
-            "message": commit_msg,
-            "content": b64_content,
-            "branch": branch,
-        }
-        if sha:
-            body["sha"] = sha
+            body = {
+                "message": commit_msg,
+                "content": b64_content,
+                "branch": branch,
+            }
+            if sha:
+                body["sha"] = sha
 
-        put_req = urllib.request.Request(
-            url,
-            data=json.dumps(body).encode("utf-8"),
-            headers={**headers, "Content-Type": "application/json"},
-            method="PUT",
-        )
-        with urllib.request.urlopen(put_req, timeout=15) as resp:
-            if resp.status in (200, 201):
-                logger.info("[GitHub Sync OK] %s:%s/%s", repo, branch, clean_path)
-                return True
-        return False
-    except urllib.error.HTTPError as err:
-        body_err = err.read().decode("utf-8", errors="replace")[:200]
-        logger.error(
-            "[GitHub Sync Error] PUT %s: %s %s", clean_path, err.code, body_err
-        )
-        return False
-    except Exception as exc:
-        logger.error("[GitHub Sync Exception] %s: %s", clean_path, exc)
-        return False
+            put_req = urllib.request.Request(
+                url,
+                data=json.dumps(body).encode("utf-8"),
+                headers={**headers, "Content-Type": "application/json"},
+                method="PUT",
+            )
+            try:
+                with urllib.request.urlopen(put_req, timeout=15) as resp:
+                    if resp.status in (200, 201):
+                        logger.info("[Benjies GitHub OK] %s:%s/%s", repo, branch, clean_path)
+                        return True, f"Pushed to {repo}@{branch}:{clean_path}"
+                    detail = f"PUT unexpected status {resp.status}"
+                    logger.warning("[Benjies GitHub] %s %s", clean_path, detail)
+                    return False, detail
+            except urllib.error.HTTPError as err:
+                detail = err.read().decode("utf-8", errors="replace")[:200]
+                if err.code == 409 and attempt == 0:
+                    logger.warning("[Benjies GitHub 409] Retrying %s", clean_path)
+                    continue
+                logger.error("[Benjies GitHub PUT] %s %s %s", clean_path, err.code, detail)
+                return False, f"PUT {err.code}: {detail}"
+            except Exception as exc:
+                logger.error("[Benjies GitHub PUT exc] %s: %s", clean_path, exc)
+                return False, f"PUT error: {exc}"
+
+    return False, "Exhausted retries after 409 conflict"
+
+
+def push_json_to_github(
+    payload: dict,
+    file_path: str,
+    commit_msg: str,
+) -> bool:
+    ok, _ = push_json_to_github_with_status(
+        payload=payload,
+        file_path=file_path,
+        commit_msg=commit_msg,
+    )
+    return ok
 
 
 def build_json_payload(month: str | None = None) -> dict:
@@ -345,13 +397,33 @@ def build_json_payload(month: str | None = None) -> dict:
     }
 
 
-def sync_benjies_github(commit_msg: str = "sync: update benjies_sync.json") -> bool:
+def sync_benjies_github_status(
+    commit_msg: str = "sync: update benjies_sync.json",
+) -> tuple[bool, str]:
+    _, _, _, path = get_github_benjies_config()
     payload = build_json_payload(month=None)
-    return push_json_to_github(
+    return push_json_to_github_with_status(
         payload=payload,
-        file_path=GITHUB_BENJIES_SYNC_PATH,
+        file_path=path,
         commit_msg=commit_msg,
     )
+
+
+def sync_benjies_github(commit_msg: str = "sync: update benjies_sync.json") -> bool:
+    ok, _ = sync_benjies_github_status(commit_msg=commit_msg)
+    return ok
+
+
+def schedule_benjies_github_sync(commit_msg: str = "sync: update benjies_sync.json") -> None:
+    """Runs GitHub sync off the blocking write path whenever an event loop is active."""
+    def _worker() -> None:
+        sync_benjies_github_status(commit_msg=commit_msg)
+
+    try:
+        loop = asyncio.get_running_loop()
+        loop.create_task(asyncio.to_thread(_worker))
+    except RuntimeError:
+        _worker()
 
 
 # ---------- Database ----------
@@ -370,8 +442,12 @@ async def json_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             return
         month = context.args[0]
 
+    sync_status = ""
     if month is None:
-        sync_benjies_github("sync: export benjies_sync.json")
+        ok, detail = await asyncio.to_thread(
+            sync_benjies_github_status, "sync: export benjies_sync.json"
+        )
+        sync_status = f"\nGitHub: {'✅' if ok else '❌'} {detail}"
 
     data = generate_json_bytes(month)
     filename = f"benjies_{month}.json" if month else "benjies_sync.json"
@@ -380,7 +456,21 @@ async def json_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.message.reply_document(
         document=bio,
         filename=filename,
-        caption=f"📦 JSON export ({month or 'all transactions'})",
+        caption=f"📦 JSON export ({month or 'all transactions'}){sync_status}",
+    )
+
+
+async def sync_benjies_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_allowed(update):
+        return
+    ok, detail = await asyncio.to_thread(
+        sync_benjies_github_status, "sync: manual /sync_benjies"
+    )
+    payload = build_json_payload(month=None)
+    tx_count = len(payload.get("transactions", []))
+    icon = "✅" if ok else "❌"
+    await update.message.reply_text(
+        f"{icon} GitHub sync: {detail}\nTransactions in payload: {tx_count}"
     )
 
 
@@ -493,7 +583,7 @@ def add_transaction(kind: str, amount_cents: int, category: str, description: st
             ),
         )
         tx_id = int(cursor.lastrowid)
-    sync_benjies_github("sync: add transaction")
+    schedule_benjies_github_sync("sync: add transaction")
     return tx_id
 
 
@@ -514,7 +604,7 @@ def update_transaction_category(tx_id: int, category: str) -> bool:
         )
         ok = cursor.rowcount == 1
     if ok:
-        sync_benjies_github("sync: update transaction category")
+        schedule_benjies_github_sync("sync: update transaction category")
     return ok
 
 
@@ -584,7 +674,7 @@ def delete_last() -> tuple | None:
         if row:
             conn.execute("DELETE FROM transactions WHERE id = ?", (row[0],))
     if row:
-        sync_benjies_github("sync: undo transaction")
+        schedule_benjies_github_sync("sync: undo transaction")
     return row
 
 
@@ -1125,7 +1215,7 @@ def add_box_move(kind: str, box: str, to_box: str | None, cents: int, note: str)
             "VALUES (?, ?, ?, ?, ?, ?)",
             (datetime.now().isoformat(timespec="seconds"), kind, box, to_box, cents, note),
         )
-    sync_benjies_github(f"sync: box {kind}")
+    schedule_benjies_github_sync(f"sync: box {kind}")
 
 
 def box_deltas(kind: str, box: str, to_box: str | None, cents: int) -> list[tuple[str, int]]:
@@ -1192,7 +1282,7 @@ def delete_last_box_move() -> tuple | None:
         if row:
             conn.execute("DELETE FROM box_moves WHERE id = ?", (row[0],))
     if row:
-        sync_benjies_github("sync: undo box move")
+        schedule_benjies_github_sync("sync: undo box move")
     return row
 
 
@@ -1429,7 +1519,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "💶 Hi, I'm Benjies.\n\n"
         "Commands:\n"
-        "  /menu  /help  /balance  /last  /undo  /find  /top\n"
+        "  /menu  /help  /balance  /json  /sync_benjies  /last  /undo  /find  /top\n"
         "  /report  /pace  /budget  /needswant  /grocery\n"
         "  /bills  /fixed  /subscriptions  /export\n"
         "  /categories  /addcat  /tagcat  /gitem\n"
@@ -2551,8 +2641,8 @@ async def eom_sweep_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def backup_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     path = make_backup()
-    sync_benjies_github("sync: scheduled backup")
-    print("Backup saved:", path)
+    ok, detail = sync_benjies_github_status("sync: scheduled backup")
+    print("Backup saved:", path, "| GitHub:", ok, detail)
 
 
 def get_timezone():
@@ -2630,9 +2720,15 @@ async def backup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not is_allowed(update):
         return
     path = make_backup()
-    sync_benjies_github("sync: manual backup")
+    ok, detail = await asyncio.to_thread(
+        sync_benjies_github_status, "sync: manual backup"
+    )
     with open(path, "rb") as file:
-        await update.message.reply_document(document=file, filename=os.path.basename(path))
+        await update.message.reply_document(
+            document=file,
+            filename=os.path.basename(path),
+            caption=f"GitHub: {'✅' if ok else '❌'} {detail}",
+        )
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2681,6 +2777,15 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
 # ---------- Main ----------
 def main() -> None:
     init_db()
+    tok, rep, br, path = get_github_benjies_config()
+    logger.info(
+        "Benjies GitHub config: repo=%r branch=%r path=%r token_set=%s",
+        rep,
+        br,
+        path,
+        bool(tok),
+    )
+
     app = (
         Application.builder()
         .token(TOKEN)
@@ -2702,6 +2807,7 @@ def main() -> None:
     app.add_handler(CommandHandler("top", top_command))
     app.add_handler(CommandHandler("grocery", grocery_command))
     app.add_handler(CommandHandler("json", json_command))
+    app.add_handler(CommandHandler("sync_benjies", sync_benjies_command))
     app.add_handler(CommandHandler("gitem", gitem_command))
     app.add_handler(CommandHandler("undo", undo))
     app.add_handler(CommandHandler("categories", categories_command))
@@ -2732,6 +2838,8 @@ def main() -> None:
     app.add_error_handler(on_error)
     schedule_jobs(app)
     print("Backup saved:", make_backup())
+    ok, detail = sync_benjies_github_status("sync: startup benjies_sync.json")
+    print(f"GitHub sync: ok={ok} ({detail})")
     print("Benjies is running. Press Ctrl+C to stop.")
     app.run_polling()
 
